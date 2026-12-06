@@ -22,6 +22,13 @@
 #   APT_SUITE    APT suite/codename.                              Default: stable
 #   APT_COMPONENT APT component.                                  Default: main
 #
+# Besides the site, the build writes $SITE_DIR/.upload-manifest.tsv: one line
+# per package file, "<path under SITE_DIR><TAB><fingerprint>". The fingerprint
+# is the SHA-256 of the file as it came out of the release (for RPMs, plus the
+# signing key, because rpmsign rewrites them on every run). The publish step
+# compares it with the copy stored next to the packages to decide what to
+# upload, so a rebuilt binary is replaced even when its name and size are not.
+#
 set -euo pipefail
 
 ASSETS_DIR="${ASSETS_DIR:-assets}"
@@ -110,10 +117,16 @@ fi
 # ---------------------------------------------------------------------------
 shopt -s nullglob nocaseglob globstar
 
+# Path under SITE_DIR -> content fingerprint. Keyed by destination, so when two
+# releases carry the same file name the fingerprint follows the copy that wins.
+declare -A upload_fpr
+sha256_of() { sha256sum "$1" | cut -d' ' -f1; }
+
 deb_count=0
 for f in "$ASSETS_DIR"/**/*.deb "$ASSETS_DIR"/*.deb; do
   [[ -f "$f" ]] || continue
   cp -f "$f" "$SITE_DIR/deb/pool/$APT_COMPONENT/"
+  upload_fpr["deb/pool/$APT_COMPONENT/$(basename "$f")"]="$(sha256_of "$f")"
   deb_count=$((deb_count + 1))
 done
 
@@ -121,6 +134,8 @@ rpm_count=0
 for f in "$ASSETS_DIR"/**/*.rpm "$ASSETS_DIR"/*.rpm; do
   [[ -f "$f" ]] || continue
   cp -f "$f" "$SITE_DIR/rpm/"
+  # Hashed before signing: a fresh signature changes the bytes on every run.
+  upload_fpr["rpm/$(basename "$f")"]="$(sha256_of "$f"):$GPG_KEY_ID"
   rpm_count=$((rpm_count + 1))
 done
 
@@ -140,11 +155,17 @@ while IFS= read -r -d '' f; do
   if [[ -z "${RELEASES_BASE_URL:-}" ]]; then
     mkdir -p "$SITE_DIR/files/$(dirname "$rel")"
     cp -f "$f" "$SITE_DIR/files/$rel"
+    upload_fpr["files/$rel"]="$(sha256_of "$f")"
   fi
   other_count=$((other_count + 1))
 done < <(find "$ASSETS_DIR" -type f -print0 2>/dev/null || true)
 
 shopt -u nocaseglob globstar
+
+: > "$SITE_DIR/.upload-manifest.tsv"
+for rel in "${!upload_fpr[@]}"; do
+  printf '%s\t%s\n' "$rel" "${upload_fpr[$rel]}"
+done | LC_ALL=C sort > "$SITE_DIR/.upload-manifest.tsv"
 
 log "Collected: ${deb_count} deb, ${rpm_count} rpm, ${other_count} other file(s)"
 
@@ -228,6 +249,9 @@ EOF
   done
 
   rm -f "$dist_dir/Release" "$dist_dir/Release.gpg" "$dist_dir/InRelease"
+  # Written outside dists/ and moved in afterwards: redirecting straight into
+  # $dist_dir/Release creates the file before apt-ftparchive scans the
+  # directory, and the Release would then list itself with a bogus hash.
   ( cd "$root" && apt-ftparchive \
       -o "APT::FTPArchive::Release::Origin=$REPO_NAME" \
       -o "APT::FTPArchive::Release::Label=$REPO_NAME" \
@@ -236,7 +260,8 @@ EOF
       -o "APT::FTPArchive::Release::Architectures=$arch_list" \
       -o "APT::FTPArchive::Release::Components=$APT_COMPONENT" \
       -o "APT::FTPArchive::Release::Description=$REPO_NAME package repository" \
-      release "dists/$APT_SUITE" ) > "$dist_dir/Release"
+      release "dists/$APT_SUITE" ) > "$root/Release.tmp"
+  mv "$root/Release.tmp" "$dist_dir/Release"
 
   log "Signing APT Release"
   gpg_sign --detach-sign --output "$dist_dir/Release.gpg" "$dist_dir/Release"
@@ -317,136 +342,12 @@ KEY_FPR="$(gpg --batch --with-colons --fingerprint "$GPG_KEY_ID" 2>/dev/null \
   | awk -F: '/^fpr:/ {print $10; exit}')"
 BUILT_AT="$(date -u '+%Y-%m-%d %H:%M UTC')"
 
-python3 - "$SITE_DIR" "$BASE_URL" "$REPO_NAME" "$APT_SUITE" "$APT_COMPONENT" \
-         "${KEY_FPR:-unknown}" "$BUILT_AT" "$PKG_BASE_URL" \
-         "${RELEASES_BASE_URL:-}" <<'PY'
-import html, os, sys, urllib.parse
-
-site, base, name, suite, component, fpr, built, pkgbase, relbase = sys.argv[1:10]
-
-def listing(subdir, exts):
-    root = os.path.join(site, subdir)
-    out = []
-    for dirpath, _dirnames, filenames in os.walk(root):
-        for fn in sorted(filenames):
-            if exts and not fn.lower().endswith(exts):
-                continue
-            full = os.path.join(dirpath, fn)
-            rel = os.path.relpath(full, site)
-            size = os.path.getsize(full)
-            out.append((rel, fn, size))
-    return sorted(out)
-
-def human(n):
-    for unit in ("B", "KiB", "MiB", "GiB"):
-        if n < 1024 or unit == "GiB":
-            return f"{n:.0f} {unit}" if unit == "B" else f"{n:.1f} {unit}"
-        n /= 1024
-
-def table(rows):
-    if not rows:
-        return "<p class='empty'>Nessun file pubblicato.</p>"
-    body = "\n".join(
-        f"<tr><td><a href='{html.escape(rel if rel.startswith('http') else pkgbase + '/' + rel)}'>{html.escape(fn)}</a></td>"
-        f"<td class='num'>{human(size)}</td></tr>"
-        for rel, fn, size in rows
-    )
-    return f"<table><thead><tr><th>File</th><th class='num'>Dimensione</th></tr></thead><tbody>{body}</tbody></table>"
-
-debs = listing("deb/pool", (".deb",))
-rpms = listing("rpm", (".rpm",))
-manifest = os.path.join(site, ".other-assets.tsv")
-if relbase and os.path.exists(manifest):
-    others = []
-    with open(manifest, encoding="utf-8") as fh:
-        for line in fh:
-            if not line.strip():
-                continue
-            rel, size = line.rstrip("\n").split("\t")
-            url = relbase.rstrip("/") + "/" + urllib.parse.quote(rel)
-            others.append((url, os.path.basename(rel), int(size)))
-    others.sort(key=lambda r: r[1])
-else:
-    others = listing("files", None)
-
-fpr_pretty = " ".join(fpr[i:i+4] for i in range(0, len(fpr), 4)) if fpr != "unknown" else fpr
-
-page = f"""<!doctype html>
-<html lang="it">
-<head>
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<title>{html.escape(name)} — repository pacchetti</title>
-<style>
-  :root {{ color-scheme: light dark; --fg:#1a1a1a; --bg:#fbfbfa; --mut:#666; --bd:#e0e0dc; --acc:#b45309; }}
-  @media (prefers-color-scheme: dark) {{
-    :root {{ --fg:#e8e8e6; --bg:#1a1a19; --mut:#a0a09c; --bd:#33332f; --acc:#f0a350; }}
-  }}
-  * {{ box-sizing: border-box; }}
-  body {{ margin:0; padding:2rem 1rem 4rem; background:var(--bg); color:var(--fg);
-         font:16px/1.6 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif; }}
-  main {{ max-width: 52rem; margin: 0 auto; }}
-  h1 {{ font-size:1.9rem; margin:0 0 .25rem; letter-spacing:-.02em; }}
-  h2 {{ font-size:1.2rem; margin:2.5rem 0 .75rem; padding-bottom:.35rem; border-bottom:1px solid var(--bd); }}
-  p.sub {{ color:var(--mut); margin:0 0 2rem; }}
-  pre {{ background:rgba(127,127,127,.10); border:1px solid var(--bd); border-radius:8px;
-         padding:1rem; overflow-x:auto; font-size:.85rem; line-height:1.5; }}
-  code {{ font-family: ui-monospace,SFMono-Regular,Menlo,monospace; }}
-  table {{ width:100%; border-collapse:collapse; font-size:.9rem; }}
-  th,td {{ text-align:left; padding:.45rem .6rem; border-bottom:1px solid var(--bd); }}
-  th {{ color:var(--mut); font-weight:600; font-size:.78rem; text-transform:uppercase; letter-spacing:.04em; }}
-  .num {{ text-align:right; white-space:nowrap; color:var(--mut); }}
-  a {{ color:var(--acc); }}
-  .empty {{ color:var(--mut); font-style:italic; }}
-  .note {{ color:var(--mut); font-size:.85rem; margin:-.25rem 0 .75rem; }}
-  footer {{ margin-top:3rem; color:var(--mut); font-size:.82rem; border-top:1px solid var(--bd); padding-top:1rem; }}
-</style>
-</head>
-<body>
-<main>
-  <h1>{html.escape(name)}</h1>
-  <p class="sub">Repository APT e DNF firmato GPG. Aggiungilo alla tua distribuzione e i pacchetti si aggiorneranno con il normale aggiornamento di sistema.</p>
-
-  <h2>Debian / Ubuntu / Linux Mint (APT)</h2>
-<pre><code>sudo install -d -m 0755 /etc/apt/keyrings
-sudo curl -fsSL {base}/public-key.asc -o /etc/apt/keyrings/{name}.asc
-sudo curl -fsSL {base}/apprelease.sources -o /etc/apt/sources.list.d/{name}.sources
-sudo apt update</code></pre>
-
-  <h2>Fedora / RHEL / CentOS (DNF)</h2>
-<pre><code>sudo curl -fsSL {base}/apprelease.repo -o /etc/yum.repos.d/{name}.repo
-sudo rpm --import {base}/public-key.asc
-sudo dnf makecache</code></pre>
-
-  <h2>openSUSE (zypper)</h2>
-<pre><code>sudo rpm --import {base}/public-key.asc
-sudo zypper addrepo --gpgcheck --refresh {pkgbase}/rpm {name}
-sudo zypper refresh</code></pre>
-
-  <h2>Pacchetti .deb</h2>
-  {table(debs)}
-
-  <h2>Pacchetti .rpm</h2>
-  {table(rpms)}
-
-  <h2>Altri file (AppImage, archivi, checksum)</h2>\n  <p class="note">Non fanno parte degli indici APT/DNF: si scaricano a mano e non si aggiornano da soli.</p>
-  {table(others)}
-
-  <footer>
-    Chiave di firma: <code>{html.escape(fpr_pretty)}</code><br>
-    <a href="public-key.asc">public-key.asc</a> ·
-    <a href="apprelease.sources">apprelease.sources</a> ·
-    <a href="apprelease.repo">apprelease.repo</a><br>
-    Indice generato il {html.escape(built)}.
-  </footer>
-</main>
-</body>
-</html>
-"""
-
-with open(os.path.join(site, "index.html"), "w", encoding="utf-8") as fh:
-    fh.write(page)
-PY
+# The page itself lives in render-landing.py; its fonts and icon in ../site.
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+cp -R "$SCRIPT_DIR/../site/." "$SITE_DIR/"
+python3 "$SCRIPT_DIR/render-landing.py" "$SITE_DIR" "$BASE_URL" "$REPO_NAME" \
+        "$APT_SUITE" "$APT_COMPONENT" "${KEY_FPR:-unknown}" "$BUILT_AT" \
+        "$PKG_BASE_URL" "${RELEASES_BASE_URL:-}"
 
 # Prevent Jekyll from stripping directories that begin with an underscore.
 rm -f "$other_manifest"

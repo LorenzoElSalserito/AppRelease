@@ -1,0 +1,53 @@
+name: Test publish path
+
+# Runs tests/publish-flow.sh: the real build script and the real R2 publish
+# step from publish-repo.yml, against a local fake bucket, checked with apt-get
+# and rpmkeys. It runs on every change to the publishing code, and
+# publish-repo.yml calls it before touching R2, so a broken publish path can
+# never reach the real bucket.
+
+on:
+  push:
+    paths:
+      - "scripts/**"
+      - "tests/**"
+      - "site/**"
+      - ".github/workflows/publish-repo.yml"
+      - ".github/workflows/test-publish.yml"
+  pull_request:
+    paths:
+      - "scripts/**"
+      - "tests/**"
+      - "site/**"
+      - ".github/workflows/publish-repo.yml"
+      - ".github/workflows/test-publish.yml"
+  workflow_call:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  publish-flow:
+    name: Release delete / re-upload scenarios
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Install repository tooling
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            dpkg-dev apt-utils createrepo-c rpm gnupg xz-utils zstd python3-yaml
+
+      - name: Run publish-flow tests
+        run: |
+          # The RPM scenarios must run here: they are the only place that
+          # covers rpm signing and DNF metadata, so a skip counts as a failure.
+          set -o pipefail
+          tests/publish-flow.sh | tee publish-flow.log
+          if grep -q 'skip' publish-flow.log; then
+            echo "::error::RPM scenarios were skipped: rpmbuild or createrepo_c missing on the runner"
+            exit 1
+          fi

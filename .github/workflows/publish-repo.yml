@@ -15,7 +15,7 @@ on:
         required: false
         default: "manual rebuild"
       force_upload:
-        description: "Re-upload every package even if name and size are unchanged. Needed after a signing key change: re-signing an RPM leaves its size identical, so the usual comparison would skip it."
+        description: "Re-upload every package even if its content fingerprint is unchanged. Normally not needed: changed binaries and a new signing key are detected automatically."
         type: boolean
         required: false
         default: false
@@ -31,8 +31,15 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  # Exercise the whole publish path on a fake bucket first: if deleting and
+  # re-creating a release could leave R2 inconsistent, nothing is published.
+  self-test:
+    name: Test publish path
+    uses: ./.github/workflows/test-publish.yml
+
   build:
     name: Build signed repository
+    needs: self-test
     runs-on: ubuntu-latest
     steps:
       - name: Check out repository
@@ -217,55 +224,63 @@ jobs:
           s3="s3://${R2_BUCKET}"
           ep=(--endpoint-url "$R2_ENDPOINT" --no-progress)
 
-          # Packages are normally compared by name and size, which is what keeps
-          # a rebuild from re-sending gigabytes. Re-signing an RPM leaves its
-          # size untouched, though, so after a key change that comparison would
-          # skip precisely the files that must be replaced. Dropping the flag
-          # falls back to comparing timestamps, and the freshly built copies are
-          # always newer.
-          cmp=(--size-only)
+          # Which packages to send is decided by content, not by name and size:
+          # a rebuilt binary can keep both and still be a different file, and
+          # the index would then promise a hash that the stale object on R2 does
+          # not match. build-repo.sh writes one fingerprint per package; the
+          # copy from the last successful run lives in the bucket, and every
+          # path whose fingerprint differs from it is uploaded. A missing remote
+          # manifest (first run, or a bucket emptied by hand) uploads everything.
+          manifest=_site/.upload-manifest.tsv
+          previous="${RUNNER_TEMP}/previous-manifest.tsv"
+          changed="${RUNNER_TEMP}/changed.txt"
+          : > "$previous"
           if [ "${FORCE_UPLOAD:-false}" = "true" ]; then
-            cmp=()
             echo "force_upload requested: every package will be re-uploaded"
+          elif ! aws s3 cp "$s3/.upload-manifest.tsv" "$previous" "${ep[@]}" 2>/dev/null; then
+            echo "No upload manifest on R2 yet: every package will be uploaded"
+            : > "$previous"
           fi
+          awk -F'\t' 'FILENAME == ARGV[1] { seen[$1] = $2; next } seen[$1] != $2 { print $1 }' \
+            "$previous" "$manifest" > "$changed"
 
           # 1. Packages first, so no published index ever points at a file that
-          #    is not there yet. `--size-only` is what keeps this cheap: the site
-          #    is rebuilt from scratch every run, so comparing timestamps would
-          #    re-upload gigabytes each time. Package filenames carry their
-          #    version, so a same-name same-size object is the same package.
-          echo "::group::Uploading packages"
-          aws s3 sync _site/deb/pool "$s3/deb/pool" "${cmp[@]}" "${ep[@]}"
-          aws s3 sync _site/rpm      "$s3/rpm"      "${cmp[@]}" "${ep[@]}" --exclude 'repodata/*'
-          if [ -d _site/files ]; then
-            aws s3 sync _site/files "$s3/files" "${cmp[@]}" "${ep[@]}"
-          fi
+          #    is not there yet.
+          echo "::group::Uploading $(wc -l < "$changed") changed package(s)"
+          while IFS= read -r rel; do
+            aws s3 cp "_site/$rel" "$s3/$rel" "${ep[@]}"
+          done < "$changed"
           echo "::endgroup::"
 
           # 2. Then the freshly signed indexes. These are compared by timestamp,
           #    so they are re-uploaded on every run: they must never be stale.
+          #    A format with no packages left gets an empty directory, so the
+          #    sync wipes its old indexes instead of leaving them pointing at
+          #    files that step 3 is about to delete.
           echo "::group::Uploading indexes"
-          if [ -d _site/deb/dists ]; then
-            aws s3 sync _site/deb/dists "$s3/deb/dists" --delete "${ep[@]}"
-          fi
-          if [ -d _site/rpm/repodata ]; then
-            aws s3 sync _site/rpm/repodata "$s3/rpm/repodata" --delete "${ep[@]}"
-          fi
+          mkdir -p _site/deb/dists _site/rpm/repodata
+          aws s3 sync _site/deb/dists "$s3/deb/dists" --delete "${ep[@]}"
+          aws s3 sync _site/rpm/repodata "$s3/rpm/repodata" --delete "${ep[@]}"
           echo "::endgroup::"
 
           # 3. Only now drop packages that no published release carries any more.
+          #    Step 1 already sent every changed file, so this sync only deletes
+          #    (and restores any object that went missing from the bucket).
           echo "::group::Pruning withdrawn packages"
-          aws s3 sync _site/deb/pool "$s3/deb/pool" "${cmp[@]}" --delete "${ep[@]}"
-          aws s3 sync _site/rpm      "$s3/rpm"      "${cmp[@]}" --delete "${ep[@]}" --exclude 'repodata/*'
-          if [ -d _site/files ]; then
-            aws s3 sync _site/files "$s3/files" "${cmp[@]}" --delete "${ep[@]}"
-          fi
+          mkdir -p _site/files
+          aws s3 sync _site/deb/pool "$s3/deb/pool" --size-only --delete "${ep[@]}"
+          aws s3 sync _site/rpm      "$s3/rpm"      --size-only --delete "${ep[@]}" --exclude 'repodata/*'
+          aws s3 sync _site/files    "$s3/files"    --size-only --delete "${ep[@]}"
           echo "::endgroup::"
+
+          # 4. Record what R2 now holds. Written last, so a run that fails
+          #    halfway leaves the old manifest and the next run retries.
+          aws s3 cp "$manifest" "$s3/.upload-manifest.tsv" "${ep[@]}"
 
           # The heavy trees now live on R2; GitHub Pages keeps only the landing
           # page, the public key and the client configuration files, which are a
           # few kilobytes in total and stay well inside the 1 GB Pages limit.
-          rm -rf _site/deb _site/rpm _site/files
+          rm -rf _site/deb _site/rpm _site/files "$manifest"
           echo "Left for GitHub Pages: $(du -sh _site | cut -f1)"
 
       - name: Wipe signing material from the runner
