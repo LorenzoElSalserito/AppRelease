@@ -13,6 +13,7 @@ are copied next to index.html by build-repo.sh.
 import html
 import os
 import re
+import subprocess
 import sys
 import urllib.parse
 
@@ -49,14 +50,33 @@ def walk(subdir, ext):
                 yield os.path.relpath(full, site), fn, os.path.getsize(full)
 
 
-def parse_deb(fn):
+def query(cmd):
+    try:
+        out = subprocess.run(cmd, capture_output=True, text=True, check=True,
+                             env={**os.environ, "LC_ALL": "C"}).stdout
+    except (OSError, subprocess.CalledProcessError):
+        return None
+    fields = out.strip().split("\t")
+    return fields if len(fields) == 3 and all(fields) else None
+
+
+# The install command needs the real package name, and release assets are
+# often named freely (associago_v0.2.0.deb holds associago-desktop), so read
+# the package metadata. The file name is only a fallback.
+def parse_deb(fn, path):
+    meta = query(["dpkg-deb", "--showformat=${Package}\t${Version}\t${Architecture}", "-W", path])
+    if meta:
+        return tuple(meta)
     parts = fn[:-4].split("_")
     if len(parts) == 3:
         return parts[0], parts[1], parts[2]
     return fn[:-4], "", ""
 
 
-def parse_rpm(fn):
+def parse_rpm(fn, path):
+    meta = query(["rpm", "-qp", "--nosignature", "--qf", "%{NAME}\t%{VERSION}-%{RELEASE}\t%{ARCH}", path])
+    if meta:
+        return tuple(meta)
     stem = fn[:-4]
     stem, _, arch = stem.rpartition(".")
     bits = stem.rsplit("-", 2)
@@ -66,23 +86,29 @@ def parse_rpm(fn):
 
 
 apps = {}  # normalized name -> app record
+aliases = {}  # normalized package or file-name prefix -> key in apps
 
 
-def app_for(pkg):
+def app_for(pkg, fn):
     key = norm(pkg)
+    # Remember the file's own name prefix too (associago_v0.2.0.deb ->
+    # associago), so an AppImage named like the package files still lands on
+    # its app even when the package is called something else.
+    aliases[key] = key
+    aliases.setdefault(norm(re.split(r"[_-]v?\d", fn, maxsplit=1)[0]), key)
     return apps.setdefault(key, {"deb": "", "rpm": "", "versions": {}, "extra": []})
 
 
 for rel, fn, size in walk("deb/pool", ".deb"):
-    pkg, ver, arch = parse_deb(fn)
-    app = app_for(pkg)
+    pkg, ver, arch = parse_deb(fn, os.path.join(site, rel))
+    app = app_for(pkg, fn)
     app["deb"] = app["deb"] or pkg
     app["versions"].setdefault(ver, []).append(
         {"url": f"{pkgbase}/{rel}", "fn": fn, "size": size, "label": f".deb · {arch or '?'}"})
 
 for rel, fn, size in walk("rpm", ".rpm"):
-    pkg, ver, arch = parse_rpm(fn)
-    app = app_for(pkg)
+    pkg, ver, arch = parse_rpm(fn, os.path.join(site, rel))
+    app = app_for(pkg, fn)
     app["rpm"] = app["rpm"] or pkg
     # rpm versions carry a release suffix; file them under the bare upstream
     # version when a .deb already uses it, so one row shows both formats.
@@ -111,7 +137,7 @@ else:
 loose = []
 for url, fn, size in sorted(others, key=lambda r: r[1].lower()):
     tag = urllib.parse.unquote(url).rsplit("/", 2)[-2] if "/" in url else ""
-    target = next((k for k in sorted(apps, key=len, reverse=True)
+    target = next((aliases[k] for k in sorted(aliases, key=len, reverse=True)
                    if k and (norm(fn).startswith(k) or norm(tag).startswith(k))), None)
     ext = fn.rsplit(".", 1)[-1] if "." in fn else ""
     label = f".{ext}" if 0 < len(ext) <= 8 else fn
