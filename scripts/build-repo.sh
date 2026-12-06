@@ -24,10 +24,10 @@
 #
 # Besides the site, the build writes $SITE_DIR/.upload-manifest.tsv: one line
 # per package file, "<path under SITE_DIR><TAB><fingerprint>". The fingerprint
-# is the SHA-256 of the file as it came out of the release (for RPMs, plus the
-# signing key, because rpmsign rewrites them on every run). The publish step
-# compares it with the copy stored next to the packages to decide what to
-# upload, so a rebuilt binary is replaced even when its name and size are not.
+# is the SHA-256 of the file exactly as published, i.e. for RPMs after signing,
+# which is the hash the DNF metadata advertises. The publish step compares it
+# with the copy stored next to the packages to decide what to upload, so a
+# rebuilt binary is replaced even when its name and size are not.
 #
 set -euo pipefail
 
@@ -134,8 +134,7 @@ rpm_count=0
 for f in "$ASSETS_DIR"/**/*.rpm "$ASSETS_DIR"/*.rpm; do
   [[ -f "$f" ]] || continue
   cp -f "$f" "$SITE_DIR/rpm/"
-  # Hashed before signing: a fresh signature changes the bytes on every run.
-  upload_fpr["rpm/$(basename "$f")"]="$(sha256_of "$f"):$GPG_KEY_ID"
+  # Fingerprinted after signing, in build_rpm.
   rpm_count=$((rpm_count + 1))
 done
 
@@ -161,11 +160,6 @@ while IFS= read -r -d '' f; do
 done < <(find "$ASSETS_DIR" -type f -print0 2>/dev/null || true)
 
 shopt -u nocaseglob globstar
-
-: > "$SITE_DIR/.upload-manifest.tsv"
-for rel in "${!upload_fpr[@]}"; do
-  printf '%s\t%s\n' "$rel" "${upload_fpr[$rel]}"
-done | LC_ALL=C sort > "$SITE_DIR/.upload-manifest.tsv"
 
 log "Collected: ${deb_count} deb, ${rpm_count} rpm, ${other_count} other file(s)"
 
@@ -282,17 +276,34 @@ build_rpm() {
   log "Signing RPM packages"
   preset_passphrase_in_agent
 
+  # The signature is made deterministic: an OpenPGP signature embeds its
+  # creation time, so signing the same package on every run would produce new
+  # bytes each time, and DNF metadata would advertise a hash that the copy
+  # already on R2 no longer matches. Pinning the time to the package's build
+  # time (or just after the newest signing key, which gpg requires) makes the
+  # same package + key give the same file, so unchanged RPMs are not uploaded.
+  local key_time
+  key_time=$(gpg --batch --with-colons --list-secret-keys "$GPG_KEY_ID" \
+             | awk -F: '/^(sec|ssb):/ && $6 > t {t = $6} END {print t + 0}')
+
   # Macros are passed on the command line so that no state is written to
   # $HOME/.rpmmacros; `--addsign` replaces any pre-existing signature, which
   # makes re-running the build safe.
-  local f
+  local f built sig_time
   for f in "$root"/*.rpm; do
     [[ -f "$f" ]] || continue
+    built=$(rpm -qp --nosignature --qf '%{BUILDTIME}' "$f" 2>/dev/null || true)
+    [[ "$built" =~ ^[0-9]+$ ]] || built=0
+    sig_time=$(( built > key_time ? built : key_time + 1 ))
+    # Never in the future: verifiers reject signatures made after "now".
+    (( sig_time <= $(date +%s) )) || sig_time=$(date +%s)
     rpmsign \
       --define "_signature gpg" \
       --define "_gpg_name $GPG_KEY_ID" \
       --define "_gpg_path ${GNUPGHOME:-$HOME/.gnupg}" \
+      --define "_gpg_sign_cmd_extra_args --faked-system-time ${sig_time}!" \
       --addsign "$f" >/dev/null
+    upload_fpr["rpm/$(basename "$f")"]="$(sha256_of "$f")"
   done
 
   log "Building DNF metadata"
@@ -305,6 +316,11 @@ build_rpm() {
 
 build_apt
 build_rpm
+
+: > "$SITE_DIR/.upload-manifest.tsv"
+for rel in "${!upload_fpr[@]}"; do
+  printf '%s\t%s\n' "$rel" "${upload_fpr[$rel]}"
+done | LC_ALL=C sort > "$SITE_DIR/.upload-manifest.tsv"
 
 # ---------------------------------------------------------------------------
 # Client configuration snippets

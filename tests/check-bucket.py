@@ -11,8 +11,8 @@ Fails (exit 1) unless:
 - no package sits in the bucket without an index referencing it;
 - the set of package file names equals EXPECTED_FILE... (when given; pass
   the single argument "-" to expect an empty repository, with no indexes);
-- every path in .upload-manifest.tsv exists, and for .deb files its
-  fingerprint is the SHA-256 of the object actually stored.
+- every path in .upload-manifest.tsv exists, and its fingerprint is the
+  SHA-256 of the object actually stored.
 
 Signatures are checked by the caller with gpg.
 """
@@ -153,7 +153,7 @@ if os.path.isfile(manifest):
             path = os.path.join(bucket, rel)
             if not os.path.isfile(path):
                 errors.append(f"manifest lists {rel}, missing from the bucket")
-            elif rel.endswith(".deb") and sha256(path) != fpr:
+            elif sha256(path) != fpr:
                 errors.append(f"manifest fingerprint of {rel} does not match the stored object")
 
 if errors:
