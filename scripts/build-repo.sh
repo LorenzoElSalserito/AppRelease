@@ -295,7 +295,12 @@ build_rpm() {
     built=$(rpm -qp --nosignature --qf '%{BUILDTIME}' "$f" 2>/dev/null || true)
     [[ "$built" =~ ^[0-9]+$ ]] || built=0
     sig_time=$(( built > key_time ? built : key_time + 1 ))
-    # Never in the future: verifiers reject signatures made after "now".
+    # Never in the future: verifiers reject signatures made after "now". A key
+    # created a moment ago (as in the tests) puts key_time + 1 just ahead of
+    # the clock; wait for it instead of clamping, because a clamped time would
+    # differ between runs and change the signed bytes. Only a build time far
+    # in the future (bad clock on the build machine) is clamped.
+    while (( sig_time > $(date +%s) && sig_time - $(date +%s) <= 5 )); do sleep 1; done
     (( sig_time <= $(date +%s) )) || sig_time=$(date +%s)
     rpmsign \
       --define "_signature gpg" \
