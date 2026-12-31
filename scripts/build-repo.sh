@@ -5,6 +5,9 @@
 #
 # Inputs (environment variables):
 #   ASSETS_DIR   Directory containing the downloaded release assets. Default: assets
+#   OTHER_ASSETS Optional list of release files that were not downloaded, one
+#                "<tag>/<name><TAB><size>" per line, as fetch-releases.sh writes
+#                it. They are only linked, so it needs RELEASES_BASE_URL.
 #   SITE_DIR     Output directory for the static site.            Default: _site
 #   BASE_URL     Public base URL of the landing site (GitHub Pages),
 #                no trailing slash.                                Required.
@@ -45,6 +48,10 @@ BASE_URL="${BASE_URL%/}"
 # applications blows through immediately.
 PKG_BASE_URL="${PKG_BASE_URL:-$BASE_URL}"
 PKG_BASE_URL="${PKG_BASE_URL%/}"
+
+# Short name used for the files a client installs: keyring, pinning, package.
+REPO_ID="${REPO_NAME,,}"
+KEYRING_NAME="$REPO_ID-archive-keyring"
 
 log() { printf '\033[1;34m==>\033[0m %s\n' "$*"; }
 
@@ -111,6 +118,10 @@ if [[ ! -s "$SITE_DIR/public-key.asc" ]]; then
   echo "ERROR: exported public key is empty — is GPG_KEY_ID correct?" >&2
   exit 1
 fi
+# The name and the binary form Debian asks third-party repositories to use. It
+# is served next to the landing page and at the root of the APT repository.
+cp "$SITE_DIR/public-key.gpg" "$SITE_DIR/$KEYRING_NAME.pgp"
+cp "$SITE_DIR/public-key.gpg" "$SITE_DIR/deb/$KEYRING_NAME.pgp"
 
 # ---------------------------------------------------------------------------
 # Collect assets
@@ -122,11 +133,53 @@ shopt -s nullglob nocaseglob globstar
 declare -A upload_fpr
 sha256_of() { sha256sum "$1" | cut -d' ' -f1; }
 
+# Where a .deb belongs in the pool, relative to SITE_DIR. The path comes from
+# the package's own metadata, laid out as Debian and reprepro do
+# (pool/main/d/doku/doku_1.0.0_amd64.deb), so release assets can be named freely.
+pool_path() {
+  local pkg ver arch src prefix
+  pkg="$(dpkg-deb -f "$1" Package)"
+  ver="$(dpkg-deb -f "$1" Version)"
+  arch="$(dpkg-deb -f "$1" Architecture)"
+  src="$(dpkg-deb -f "$1" Source)"
+  if [[ -z "$pkg" || -z "$ver" || -z "$arch" ]]; then
+    echo "ERROR: $1 lacks Package, Version or Architecture" >&2
+    return 1
+  fi
+  src="${src%% *}"; src="${src:-$pkg}"
+  prefix="${src:0:1}"
+  [[ "$src" == lib?* ]] && prefix="${src:0:4}"
+  printf 'deb/pool/%s/%s/%s/%s_%s_%s.deb\n' \
+    "$APT_COMPONENT" "$prefix" "$src" "$pkg" "${ver#*:}" "$arch"
+}
+
+# For the landing page: the name each package had in its release, and the
+# packages that changed name, "<old><TAB><new>". The packages made here have no
+# release name and are not on the page.
+origins="$SITE_DIR/.deb-origins.tsv"
+renamed="$SITE_DIR/.renamed.tsv"
+: > "$origins"
+: > "$renamed"
+
+# add_deb FILE [NAME IN THE RELEASE]
+add_deb() {
+  local f=$1 origin=${2:-} rel sum
+  rel="$(pool_path "$f")"
+  sum="$(sha256_of "$f")"
+  if [[ -n "${upload_fpr[$rel]:-}" && "${upload_fpr[$rel]}" != "$sum" ]]; then
+    echo "::warning::$(basename "$rel") is in more than one release with different contents: $f wins. APT expects a new version for every new build."
+  fi
+  mkdir -p "$SITE_DIR/$(dirname "$rel")"
+  # Linked where possible: with a few releases the copies would fill the runner.
+  ln -f "$f" "$SITE_DIR/$rel" 2>/dev/null || cp -f "$f" "$SITE_DIR/$rel"
+  upload_fpr["$rel"]="$sum"
+  [[ -z "$origin" ]] || printf '%s\t%s\n' "$rel" "$origin" >> "$origins"
+}
+
 deb_count=0
-for f in "$ASSETS_DIR"/**/*.deb "$ASSETS_DIR"/*.deb; do
+for f in "$ASSETS_DIR"/**/*.deb; do
   [[ -f "$f" ]] || continue
-  cp -f "$f" "$SITE_DIR/deb/pool/$APT_COMPONENT/"
-  upload_fpr["deb/pool/$APT_COMPONENT/$(basename "$f")"]="$(sha256_of "$f")"
+  add_deb "$f" "$(basename "$f")"
   deb_count=$((deb_count + 1))
 done
 
@@ -158,10 +211,103 @@ while IFS= read -r -d '' f; do
   fi
   other_count=$((other_count + 1))
 done < <(find "$ASSETS_DIR" -type f -print0 2>/dev/null || true)
+if [[ -n "${RELEASES_BASE_URL:-}" && -s "${OTHER_ASSETS:-}" ]]; then
+  cat "$OTHER_ASSETS" >> "$other_manifest"
+  other_count=$((other_count + $(wc -l < "$OTHER_ASSETS")))
+fi
 
 shopt -u nocaseglob globstar
 
 log "Collected: ${deb_count} deb, ${rpm_count} rpm, ${other_count} other file(s)"
+
+# ---------------------------------------------------------------------------
+# Keyring package
+# ---------------------------------------------------------------------------
+# Delivers updates of the signing certificate, such as a later expiry date, to
+# the machines that already use the repository. The version is the date of the
+# newest signature in the certificate and the archive is not compressed, so the
+# same certificate always gives the same file.
+build_keyring_package() {
+  local stamp ver uid work
+  stamp="$(gpg --batch --with-colons --list-sigs "$GPG_KEY_ID" \
+           | awk -F: '$1 == "sig" && $6 > t {t = $6} END {print t + 0}')"
+  ver="$(date -u -d "@$stamp" +%Y.%m.%d.%H%M%S)"
+  uid="$(gpg --batch --with-colons --list-keys "$GPG_KEY_ID" \
+         | awk -F: '$1 == "uid" && !u {u = $10} END {print u}')"
+
+  log "Building $KEYRING_NAME $ver"
+  work="$(mktemp -d)"
+  install -d -m 0755 "$work/root" "$work/root/DEBIAN" "$work/root/usr" \
+    "$work/root/usr/share" "$work/root/usr/share/keyrings"
+  install -m 0644 "$SITE_DIR/public-key.gpg" "$work/root/usr/share/keyrings/$KEYRING_NAME.pgp"
+  cat > "$work/root/DEBIAN/control" <<EOF
+Package: $KEYRING_NAME
+Version: $ver
+Architecture: all
+Maintainer: $uid
+Section: misc
+Priority: optional
+Homepage: $BASE_URL
+Description: OpenPGP certificate of the $REPO_NAME repository
+ The certificate that APT uses to check the packages of $REPO_NAME. Keep this
+ package installed to receive updates of the certificate.
+EOF
+  chmod 0644 "$work/root/DEBIAN/control"
+  SOURCE_DATE_EPOCH="$stamp" dpkg-deb -Znone --root-owner-group \
+    --build "$work/root" "$work/$KEYRING_NAME.deb" >/dev/null
+  add_deb "$work/$KEYRING_NAME.deb"
+  rm -rf "$work"
+}
+
+# ---------------------------------------------------------------------------
+# Packages that changed name
+# ---------------------------------------------------------------------------
+# DNF follows "Obsoletes" by itself; `apt upgrade` never moves to a package with
+# another name. As in Debian, the old name goes on as an empty package, one step
+# newer, that depends on the new one. It is made for every .deb whose Conflicts
+# or Breaks and Replaces name the old package up to a version, such as
+# "nota-desktop (<= 1.1.0)": without the version the two could not be installed
+# together, and nothing is made.
+build_transitional_packages() {
+  local f pkg ver old upto stamp work
+  while IFS= read -r f; do
+    pkg="$(dpkg-deb -f "$f" Package)"
+    ver="$(dpkg-deb -f "$f" Version)"
+    while read -r old upto; do
+      grep -qxF "$old $upto" < <(dpkg-deb -f "$f" Conflicts Breaks | relations) || continue
+      dpkg --compare-versions "$ver.1" gt "$upto" || continue
+      grep -qxF "$old"$'\t'"$pkg" "$renamed" || printf '%s\t%s\n' "$old" "$pkg" >> "$renamed"
+
+      log "Building $old $ver.1, which brings $pkg"
+      stamp="$(dpkg-deb --ctrl-tarfile "$f" | tar -tv --full-time --utc | awk 'NR == 1 {print $4 " " $5}')"
+      work="$(mktemp -d)"
+      install -d -m 0755 "$work/root" "$work/root/DEBIAN"
+      cat > "$work/root/DEBIAN/control" <<EOF
+Package: $old
+Version: $ver.1
+Architecture: all
+Maintainer: $(dpkg-deb -f "$f" Maintainer)
+Depends: $pkg (>= $ver)
+Section: oldlibs
+Priority: optional
+Description: transitional package for $pkg
+ This package is empty. It brings $pkg, the new name of $old,
+ to the computers that have the old one, and can be removed afterwards.
+EOF
+      chmod 0644 "$work/root/DEBIAN/control"
+      SOURCE_DATE_EPOCH="$(date -u -d "$stamp" +%s)" dpkg-deb -Znone --root-owner-group \
+        --build "$work/root" "$work/$old.deb" >/dev/null
+      add_deb "$work/$old.deb"
+      rm -rf "$work"
+    done < <(dpkg-deb -f "$f" Replaces | relations)
+  done < <(find "$SITE_DIR/deb/pool" -name '*.deb' | LC_ALL=C sort)
+}
+
+# "Conflicts: a (<= 1), b" -> "a 1": the relations of a control field that stop
+# at a version, one per line.
+relations() {
+  sed 's/^[A-Za-z]*: //' | tr ',' '\n' | sed -nE 's/^ *([a-z0-9][a-z0-9+.-]+) *\(<= *([^ )]+)\) *$/\1 \2/p'
+}
 
 # ---------------------------------------------------------------------------
 # APT repository
@@ -175,12 +321,18 @@ build_apt() {
     return 0
   fi
 
+  build_transitional_packages
+  build_keyring_package
+
   log "Building APT index"
   mkdir -p "$dist_dir/$APT_COMPONENT"
 
   local all_packages
   all_packages="$(mktemp)"
-  ( cd "$root" && apt-ftparchive packages "pool/$APT_COMPONENT" ) > "$all_packages"
+  # MD5 and SHA-1 are left out: APT no longer trusts either.
+  ( cd "$root" && apt-ftparchive \
+      -o APT::FTPArchive::MD5=false -o APT::FTPArchive::SHA1=false \
+      packages "pool/$APT_COMPONENT" ) > "$all_packages"
 
   # Split the flat Packages file per architecture. Packages marked
   # `Architecture: all` are replicated into every concrete architecture index so
@@ -194,7 +346,9 @@ packages_file, dist_dir, component = sys.argv[1], sys.argv[2], sys.argv[3]
 with open(packages_file, "r", encoding="utf-8") as fh:
     raw = fh.read()
 
-stanzas = [s for s in raw.split("\n\n") if s.strip()]
+# Sorted, so the same packages always give the same index: apt-ftparchive lists
+# them in the order the file system returns.
+stanzas = sorted(s.strip("\n") for s in raw.split("\n\n") if s.strip())
 
 def arch_of(stanza):
     for line in stanza.splitlines():
@@ -230,7 +384,7 @@ PY
   local arch
   for arch in $arch_list; do
     local bindir="$dist_dir/$APT_COMPONENT/binary-$arch"
-    gzip -9 -k -f "$bindir/Packages"
+    gzip -9 -n -k -f "$bindir/Packages"
     xz -9 -k -f "$bindir/Packages" 2>/dev/null || true
     # Minimal per-component Release file, required by strict APT clients.
     cat > "$bindir/Release" <<EOF
@@ -254,8 +408,20 @@ EOF
       -o "APT::FTPArchive::Release::Architectures=$arch_list" \
       -o "APT::FTPArchive::Release::Components=$APT_COMPONENT" \
       -o "APT::FTPArchive::Release::Description=$REPO_NAME package repository" \
+      -o APT::FTPArchive::Release::Acquire-By-Hash=yes \
+      -o APT::FTPArchive::MD5=false -o APT::FTPArchive::SHA1=false \
       release "dists/$APT_SUITE" ) > "$root/Release.tmp"
   mv "$root/Release.tmp" "$dist_dir/Release"
+
+  # Every index is also served under its own hash. A client that already holds
+  # the previous Release file keeps finding the indexes it describes while a new
+  # version is being uploaded, instead of stopping on "Hash Sum mismatch".
+  local algo digest name
+  while read -r algo digest name; do
+    install -D -m 0644 "$dist_dir/$name" \
+      "$dist_dir/$(dirname "$name")/by-hash/$algo/$digest"
+  done < <(awk '/^[A-Za-z0-9-]+:/ {algo = substr($1, 1, length($1) - 1); next}
+                NF == 3 {print algo, $1, $3}' "$dist_dir/Release")
 
   log "Signing APT Release"
   gpg_sign --detach-sign --output "$dist_dir/Release.gpg" "$dist_dir/Release"
@@ -306,6 +472,7 @@ build_rpm() {
       --define "_signature gpg" \
       --define "_gpg_name $GPG_KEY_ID" \
       --define "_gpg_path ${GNUPGHOME:-$HOME/.gnupg}" \
+      --define "__gpg $(command -v gpg)" \
       --define "_gpg_sign_cmd_extra_args --faked-system-time ${sig_time}!" \
       --addsign "$f" >/dev/null
     upload_fpr["rpm/$(basename "$f")"]="$(sha256_of "$f")"
@@ -338,12 +505,22 @@ Types: deb
 URIs: $PKG_BASE_URL/deb
 Suites: $APT_SUITE
 Components: $APT_COMPONENT
-Signed-By: /etc/apt/keyrings/$REPO_NAME.asc
+Signed-By: /usr/share/keyrings/$KEYRING_NAME.pgp
 EOF
 
 # One-line legacy format, for older APT.
 cat > "$SITE_DIR/apprelease.list" <<EOF
-deb [signed-by=/etc/apt/keyrings/$REPO_NAME.asc] $PKG_BASE_URL/deb $APT_SUITE $APT_COMPONENT
+deb [signed-by=/usr/share/keyrings/$KEYRING_NAME.pgp] $PKG_BASE_URL/deb $APT_SUITE $APT_COMPONENT
+EOF
+
+# Pinning. At priority 100 the applications install and upgrade as usual, but
+# this repository can never replace a package of the distribution. It names the
+# host, which the user controls, and not a field of the Release file.
+pkg_host="${PKG_BASE_URL#*://}"; pkg_host="${pkg_host%%/*}"
+cat > "$SITE_DIR/apprelease.pref" <<EOF
+Package: *
+Pin: origin ${pkg_host%%:*}
+Pin-Priority: 100
 EOF
 
 cat > "$SITE_DIR/apprelease.repo" <<EOF
@@ -371,7 +548,7 @@ python3 "$SCRIPT_DIR/render-landing.py" "$SITE_DIR" "$BASE_URL" "$REPO_NAME" \
         "$PKG_BASE_URL" "${RELEASES_BASE_URL:-}"
 
 # Prevent Jekyll from stripping directories that begin with an underscore.
-rm -f "$other_manifest"
+rm -f "$other_manifest" "$origins" "$renamed"
 touch "$SITE_DIR/.nojekyll"
 
 log "Site ready in $SITE_DIR"

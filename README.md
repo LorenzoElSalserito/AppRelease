@@ -42,15 +42,13 @@ half, APT has no way to tell my packages from something a third party swapped in
 along the way, and it will refuse the repository outright.
 
 ```bash
-sudo install -d -m 0755 /etc/apt/keyrings
-sudo curl -fsSL https://lorenzoelsalserito.github.io/AppRelease/public-key.asc \
-  -o /etc/apt/keyrings/AppRelease.asc
-sudo chmod 0644 /etc/apt/keyrings/AppRelease.asc
+sudo curl -fsSL https://lorenzoelsalserito.github.io/AppRelease/apprelease-archive-keyring.pgp \
+  -o /usr/share/keyrings/apprelease-archive-keyring.pgp
 ```
 
-The key goes in `/etc/apt/keyrings/`, not in the old system-wide keyring: that
-way it is trusted **for this repository only**, and it cannot be used to vouch
-for anything else on your machine.
+The key goes in its own file, not in the old system-wide keyring: that way it is
+trusted **for this repository only**, and it cannot be used to vouch for
+anything else on your machine.
 
 **Step 2 — add the source.**
 This file tells APT where the repository lives and which key must have signed
@@ -61,15 +59,27 @@ sudo curl -fsSL https://lorenzoelsalserito.github.io/AppRelease/apprelease.sourc
   -o /etc/apt/sources.list.d/AppRelease.sources
 ```
 
-**Step 3 — refresh the package lists.**
+**Step 3 — keep your distribution's packages safe.**
+This file gives the repository a low priority. My applications install and
+upgrade as usual, but the repository can never replace a package that comes from
+your distribution.
+
+```bash
+sudo curl -fsSL https://lorenzoelsalserito.github.io/AppRelease/apprelease.pref \
+  -o /etc/apt/preferences.d/AppRelease.pref
+```
+
+**Step 4 — refresh the package lists.**
 APT downloads the repository index, checks its signature against the key from
-step 1, and only then makes the packages available.
+step 1, and only then makes the packages available. The small package installed
+by the second command keeps the key up to date from now on.
 
 ```bash
 sudo apt update
+sudo apt install apprelease-archive-keyring
 ```
 
-If this command ends without warnings, you are done. Install anything you see on
+If `apt update` ends without warnings, you are done. Install anything you see on
 the [repository page](https://lorenzoelsalserito.github.io/AppRelease/):
 
 ```bash
@@ -80,14 +90,21 @@ sudo apt install <package-name>
 <summary>Debian 10 and earlier, Ubuntu 20.04 and earlier</summary>
 
 The `.sources` format used in step 2 requires APT 2.4 or newer. On older systems
-replace that step with the classic one-line format — it does exactly the same
-thing:
+replace that step with the classic one-line format, which does exactly the same
+thing. The other steps do not change:
 
 ```bash
 sudo curl -fsSL https://lorenzoelsalserito.github.io/AppRelease/apprelease.list \
   -o /etc/apt/sources.list.d/AppRelease.list
-sudo apt update
 ```
+</details>
+
+<details>
+<summary>You added the repository before and the key is in <code>/etc/apt/keyrings</code></summary>
+
+Your setup keeps working: there is nothing you must do. To get the key updates
+and the low priority as well, run steps 1 to 4 again, then remove the old key
+with `sudo rm /etc/apt/keyrings/AppRelease.asc`.
 </details>
 
 ### Fedora, RHEL, CentOS Stream, AlmaLinux, Rocky (DNF)
@@ -119,7 +136,7 @@ sudo rpm --import https://lorenzoelsalserito.github.io/AppRelease/public-key.asc
 
 # 2. Add the repository with signature checking on and automatic refresh enabled.
 sudo zypper addrepo --gpgcheck --refresh \
-  https://lorenzoelsalserito.github.io/AppRelease/rpm AppRelease
+  https://pub-0fcf4df0803043fe877a2bd1388eecfd.r2.dev/rpm AppRelease
 
 # 3. Download the index.
 sudo zypper refresh
@@ -171,7 +188,7 @@ For reference, this is what gets verified and by whom:
 | --- | --- |
 | The repository index (the list of available packages and their hashes) | `apt update` / `dnf makecache`, against the key you installed |
 | Each `.rpm` package | `gpgcheck=1`, before installing |
-| Each `.deb` package | `apt`, via the SHA256 hash recorded in the signed index |
+| Each `.deb` package | `apt`, via the SHA-256 and SHA-512 hashes recorded in the signed index |
 
 ---
 
@@ -204,9 +221,12 @@ you already installed. Uninstall those first if you want them gone
 (`sudo apt remove <package-name>` / `sudo dnf remove <package-name>`).
 
 ```bash
-# Debian, Ubuntu, Mint, Pop!_OS — drop the source and the key, then refresh
+# Debian, Ubuntu, Mint, Pop!_OS — drop the key package, the source and the key, then refresh
+sudo apt remove apprelease-archive-keyring
 sudo rm -f /etc/apt/sources.list.d/AppRelease.sources \
            /etc/apt/sources.list.d/AppRelease.list \
+           /etc/apt/preferences.d/AppRelease.pref \
+           /usr/share/keyrings/apprelease-archive-keyring.pgp \
            /etc/apt/keyrings/AppRelease.asc
 sudo apt update
 ```
@@ -296,14 +316,12 @@ metà pubblica, APT non ha modo di distinguere i miei pacchetti da qualcosa che
 qualcun altro abbia sostituito lungo il percorso, e rifiuterà il repository.
 
 ```bash
-sudo install -d -m 0755 /etc/apt/keyrings
-sudo curl -fsSL https://lorenzoelsalserito.github.io/AppRelease/public-key.asc \
-  -o /etc/apt/keyrings/AppRelease.asc
-sudo chmod 0644 /etc/apt/keyrings/AppRelease.asc
+sudo curl -fsSL https://lorenzoelsalserito.github.io/AppRelease/apprelease-archive-keyring.pgp \
+  -o /usr/share/keyrings/apprelease-archive-keyring.pgp
 ```
 
-La chiave finisce in `/etc/apt/keyrings/`, non nel vecchio portachiavi di
-sistema: così vale **solo per questo repository** e non può garantire per nient'altro
+La chiave finisce in un file tutto suo, non nel vecchio portachiavi di sistema:
+così vale **solo per questo repository** e non può garantire per nient'altro
 installato sulla tua macchina.
 
 **Passo 2 — aggiungi la sorgente.**
@@ -316,15 +334,27 @@ sudo curl -fsSL https://lorenzoelsalserito.github.io/AppRelease/apprelease.sourc
   -o /etc/apt/sources.list.d/AppRelease.sources
 ```
 
-**Passo 3 — aggiorna gli elenchi dei pacchetti.**
+**Passo 3 — proteggi i pacchetti della tua distribuzione.**
+Questo file dà al repository una priorità bassa. Le mie applicazioni si
+installano e si aggiornano come sempre, ma il repository non può mai sostituire
+un pacchetto della tua distribuzione.
+
+```bash
+sudo curl -fsSL https://lorenzoelsalserito.github.io/AppRelease/apprelease.pref \
+  -o /etc/apt/preferences.d/AppRelease.pref
+```
+
+**Passo 4 — aggiorna gli elenchi dei pacchetti.**
 APT scarica l'indice del repository, ne verifica la firma con la chiave del
-passo 1 e solo allora rende disponibili i pacchetti.
+passo 1 e solo allora rende disponibili i pacchetti. Il piccolo pacchetto
+installato dal secondo comando tiene aggiornata la chiave da qui in avanti.
 
 ```bash
 sudo apt update
+sudo apt install apprelease-archive-keyring
 ```
 
-Se il comando finisce senza avvisi, hai finito. Installa quello che vedi sulla
+Se `apt update` finisce senza avvisi, hai finito. Installa quello che vedi sulla
 [pagina del repository](https://lorenzoelsalserito.github.io/AppRelease/):
 
 ```bash
@@ -336,13 +366,20 @@ sudo apt install <nome-pacchetto>
 
 Il formato `.sources` del passo 2 richiede APT 2.4 o superiore. Sui sistemi più
 vecchi sostituisci quel passo con il formato classico a riga singola, che fa
-esattamente la stessa cosa:
+esattamente la stessa cosa. Gli altri passi non cambiano:
 
 ```bash
 sudo curl -fsSL https://lorenzoelsalserito.github.io/AppRelease/apprelease.list \
   -o /etc/apt/sources.list.d/AppRelease.list
-sudo apt update
 ```
+</details>
+
+<details>
+<summary>Avevi già aggiunto il repository e la chiave è in <code>/etc/apt/keyrings</code></summary>
+
+La tua configurazione continua a funzionare: non devi fare nulla. Se vuoi anche
+gli aggiornamenti della chiave e la priorità bassa, ripeti i passi da 1 a 4, poi
+togli la vecchia chiave con `sudo rm /etc/apt/keyrings/AppRelease.asc`.
 </details>
 
 ### Fedora, RHEL, CentOS Stream, AlmaLinux, Rocky (DNF)
@@ -374,7 +411,7 @@ sudo rpm --import https://lorenzoelsalserito.github.io/AppRelease/public-key.asc
 
 # 2. Aggiunge il repository con verifica della firma e aggiornamento automatico.
 sudo zypper addrepo --gpgcheck --refresh \
-  https://lorenzoelsalserito.github.io/AppRelease/rpm AppRelease
+  https://pub-0fcf4df0803043fe877a2bd1388eecfd.r2.dev/rpm AppRelease
 
 # 3. Scarica l'indice.
 sudo zypper refresh
@@ -422,7 +459,7 @@ Per riferimento, ecco che cosa viene verificato e da chi:
 | --- | --- |
 | L'indice del repository (elenco dei pacchetti e relativi hash) | `apt update` / `dnf makecache`, con la chiave che hai installato |
 | Ogni pacchetto `.rpm` | `gpgcheck=1`, prima dell'installazione |
-| Ogni pacchetto `.deb` | `apt`, tramite l'hash SHA256 scritto nell'indice firmato |
+| Ogni pacchetto `.deb` | `apt`, tramite gli hash SHA-256 e SHA-512 scritti nell'indice firmato |
 
 ---
 
@@ -450,9 +487,12 @@ pacchetti che hai già installato. Se vuoi togliere anche quelli, disinstallali
 prima (`sudo apt remove <nome-pacchetto>` / `sudo dnf remove <nome-pacchetto>`).
 
 ```bash
-# Debian, Ubuntu, Mint, Pop!_OS — togli sorgente e chiave, poi aggiorna
+# Debian, Ubuntu, Mint, Pop!_OS — togli il pacchetto della chiave, la sorgente e la chiave, poi aggiorna
+sudo apt remove apprelease-archive-keyring
 sudo rm -f /etc/apt/sources.list.d/AppRelease.sources \
            /etc/apt/sources.list.d/AppRelease.list \
+           /etc/apt/preferences.d/AppRelease.pref \
+           /usr/share/keyrings/apprelease-archive-keyring.pgp \
            /etc/apt/keyrings/AppRelease.asc
 sudo apt update
 ```

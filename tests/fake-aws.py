@@ -5,7 +5,8 @@ Implements only what the publish step of publish-repo.yml uses:
 
     aws --version
     aws s3 cp   <src> <dst>  [--endpoint-url X] [--no-progress]
-    aws s3 sync <src> <dst>  [--size-only] [--delete] [--exclude PATTERN]...
+    aws s3 sync <src> <dst>  [--size-only] [--delete]
+                             [--exclude PATTERN | --include PATTERN]...
 
 s3://<bucket>/<key> maps to $FAKE_S3_ROOT/<key>. The semantics follow the real
 CLI where the workflow depends on them:
@@ -14,7 +15,9 @@ CLI where the workflow depends on them:
 - `sync` uploads a file when the remote copy is missing or has a different
   size, or, without --size-only, when the local copy is newer;
 - `--delete` removes remote objects with no local counterpart, except those
-  matched by --exclude, which sync neither uploads nor deletes;
+  filtered out, which sync neither uploads nor deletes;
+- --exclude and --include are applied in order and the last match wins;
+- `sync` from s3 gives each local file the timestamp of the object;
 - a local source directory that does not exist is an error.
 
 Every PUT, DEL and GET is appended to $FAKE_AWS_LOG. An upload whose key
@@ -57,18 +60,18 @@ def put(src, key):
 
 
 def parse(args):
-    pos, opts, excludes = [], set(), []
+    pos, opts, filters = [], set(), []
     it = iter(args)
     for a in it:
         if a == "--endpoint-url":
             next(it)
-        elif a == "--exclude":
-            excludes.append(next(it))
+        elif a in ("--exclude", "--include"):
+            filters.append((a == "--exclude", next(it)))
         elif a.startswith("--"):
             opts.add(a)
         else:
             pos.append(a)
-    return pos, opts, excludes
+    return pos, opts, filters
 
 
 def cp(src, dst):
@@ -86,16 +89,44 @@ def cp(src, dst):
         log("GET", key)
 
 
-def sync(src, dst, opts, excludes):
+def is_excluded(rel, filters):
+    out = False
+    for exclude, pattern in filters:
+        if fnmatch.fnmatch(rel, pattern):
+            out = exclude
+    return out
+
+
+def sync_down(src, dst, opts, filters):
+    if opts - {"--no-progress"}:
+        die(f"fake aws: unsupported options for s3 -> local sync: {sorted(opts)}", 2)
+    prefix = s3_key(src).rstrip("/")
+    remote_root = os.path.join(ROOT, prefix)
+    for dirpath, _dirs, files in os.walk(remote_root):
+        for fn in files:
+            full = os.path.join(dirpath, fn)
+            rel = os.path.relpath(full, remote_root)
+            if is_excluded(rel, filters):
+                continue
+            target = os.path.join(dst, rel)
+            os.makedirs(os.path.dirname(target), exist_ok=True)
+            shutil.copy2(full, target)
+            log("GET", f"{prefix}/{rel}")
+
+
+def sync(src, dst, opts, filters):
+    if src.startswith("s3://") and not dst.startswith("s3://"):
+        sync_down(src, dst, opts, filters)
+        return
     if not dst.startswith("s3://"):
-        die("fake aws: only local -> s3 sync is supported", 2)
+        die("fake aws: local -> local sync is not a thing", 2)
     if not os.path.isdir(src):
         die(f"The user-provided path {src} does not exist.", 255)
     prefix = s3_key(dst).rstrip("/")
     remote_root = os.path.join(ROOT, prefix)
 
     def excluded(rel):
-        return any(fnmatch.fnmatch(rel, p) for p in excludes)
+        return is_excluded(rel, filters)
 
     local = set()
     for dirpath, _dirs, files in os.walk(src):
@@ -134,11 +165,11 @@ def main(argv):
         return
     if argv[:1] != ["s3"] or len(argv) < 2:
         die(f"fake aws: unsupported command: {' '.join(argv)}", 2)
-    pos, opts, excludes = parse(argv[2:])
+    pos, opts, filters = parse(argv[2:])
     if argv[1] == "cp" and len(pos) == 2:
         cp(*pos)
     elif argv[1] == "sync" and len(pos) == 2:
-        sync(pos[0], pos[1], opts, excludes)
+        sync(pos[0], pos[1], opts, filters)
     else:
         die(f"fake aws: unsupported command: {' '.join(argv)}", 2)
 

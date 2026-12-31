@@ -99,15 +99,32 @@ def app_for(pkg, fn):
     return apps.setdefault(key, {"deb": "", "rpm": "", "versions": {}, "extra": []})
 
 
+def pairs(fn):
+    with open(os.path.join(site, fn), encoding="utf-8") as fh:
+        return dict(line.rstrip("\n").split("\t") for line in fh if line.strip())
+
+
+# The pool is named after the package metadata; build-repo.sh records the name
+# each file had in its release, which is what the AppImages next to it share.
+# What it made itself, such as the keyring package, has none and is not listed.
+origins = pairs(".deb-origins.tsv")
+# A package that changed name is one app, under the name it has now.
+renamed = pairs(".renamed.tsv")
+
+keyring = f"{name.lower()}-archive-keyring"
 for rel, fn, size in walk("deb/pool", ".deb"):
+    if rel not in origins:
+        continue
     pkg, ver, arch = parse_deb(fn, os.path.join(site, rel))
-    app = app_for(pkg, fn)
+    pkg = renamed.get(pkg, pkg)
+    app = app_for(pkg, origins[rel])
     app["deb"] = app["deb"] or pkg
     app["versions"].setdefault(ver, []).append(
-        {"url": f"{pkgbase}/{rel}", "fn": fn, "size": size, "label": f".deb · {arch or '?'}"})
+        {"url": f"{pkgbase}/{urllib.parse.quote(rel)}", "fn": fn, "size": size, "label": f".deb · {arch or '?'}"})
 
 for rel, fn, size in walk("rpm", ".rpm"):
     pkg, ver, arch = parse_rpm(fn, os.path.join(site, rel))
+    pkg = renamed.get(pkg, pkg)
     app = app_for(pkg, fn)
     app["rpm"] = app["rpm"] or pkg
     # rpm versions carry a release suffix; file them under the bare upstream
@@ -218,12 +235,15 @@ def app_row(app):
 fpr_pretty = " ".join(fpr[i:i + 4] for i in range(0, len(fpr), 4)) if fpr != "unknown" else fpr
 repo_url = relbase.rsplit("/releases/", 1)[0] if "/releases/" in relbase else ""
 
-apt_cmd = f"""sudo install -d -m 0755 /etc/apt/keyrings
-sudo curl -fsSL {base}/public-key.asc \\
-  -o /etc/apt/keyrings/{name}.asc
-sudo curl -fsSL {base}/apprelease.sources \\
-  -o /etc/apt/sources.list.d/{name}.sources
-sudo apt update"""
+# The long address goes on the second line: the copy button sits on the first.
+apt_cmd = f"""sudo curl -fsSLo /usr/share/keyrings/{keyring}.pgp \\
+  {base}/{keyring}.pgp
+sudo curl -fsSLo /etc/apt/sources.list.d/{name}.sources \\
+  {base}/apprelease.sources
+sudo curl -fsSLo /etc/apt/preferences.d/{name}.pref \\
+  {base}/apprelease.pref
+sudo apt update
+sudo apt install {keyring}"""
 apt_legacy = f"""sudo curl -fsSL {base}/apprelease.list \\
   -o /etc/apt/sources.list.d/{name}.list
 sudo apt update"""
@@ -440,10 +460,11 @@ page = f"""<!doctype html>
     <div class="panel" role="tabpanel" id="p-apt" aria-labelledby="t-apt">
       <h3 class="tab-title">Debian, Ubuntu, Linux Mint (APT)</h3>
       {code_block(apt_cmd, "comandi APT")}
+      <p>Il file <code>.pref</code> impedisce a questo repository di sostituire i pacchetti della tua distribuzione. L'ultimo comando tiene aggiornata la chiave.</p>
       <details>
         <summary>Debian 10 o Ubuntu 20.04 e precedenti</summary>
         {code_block(apt_legacy, "comandi APT per versioni precedenti")}
-        <p>Il formato <code>.sources</code> richiede APT 2.4 o successivo. Questo file fa la stessa cosa nel formato classico.</p>
+        <p>Il formato <code>.sources</code> richiede APT 2.4 o successivo. Questo file fa la stessa cosa nel formato classico: usalo al posto di <code>{esc(name)}.sources</code>, gli altri comandi restano uguali.</p>
       </details>
     </div>
     <div class="panel" role="tabpanel" id="p-dnf" aria-labelledby="t-dnf">
@@ -469,7 +490,9 @@ page = f"""<!doctype html>
     {code_block(fpr_pretty, "impronta della chiave").replace('<pre>', '<pre class="fpr">', 1)}
     <ul class="links">
       <li><a href="public-key.asc">public-key.asc</a></li>
+      <li><a href="{esc(keyring)}.pgp">{esc(keyring)}.pgp</a></li>
       <li><a href="apprelease.sources">apprelease.sources</a></li>
+      <li><a href="apprelease.pref">apprelease.pref</a></li>
       <li><a href="apprelease.list">apprelease.list</a></li>
       <li><a href="apprelease.repo">apprelease.repo</a></li>
     </ul>

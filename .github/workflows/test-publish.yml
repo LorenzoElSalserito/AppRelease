@@ -39,15 +39,16 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            dpkg-dev apt-utils createrepo-c rpm gnupg xz-utils zstd python3-yaml
+            dpkg-dev apt-utils createrepo-c rpm gnupg xz-utils zstd python3-yaml reprepro
 
       - name: Run publish-flow tests
         run: |
-          # The RPM scenarios must run here: they are the only place that
-          # covers rpm signing and DNF metadata, so a skip counts as a failure.
+          # The RPM scenarios and the comparison with reprepro must run here:
+          # they are the only place that covers rpm signing, DNF metadata and
+          # the pool layout, so a skip counts as a failure.
           set -o pipefail
           tests/publish-flow.sh | tee publish-flow.log
           if grep -q 'skip' publish-flow.log; then
-            echo "::error::RPM scenarios were skipped: rpmbuild or createrepo_c missing on the runner"
+            echo "::error::Scenarios were skipped: rpmbuild, createrepo_c or reprepro missing on the runner"
             exit 1
           fi

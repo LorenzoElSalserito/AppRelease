@@ -51,35 +51,11 @@ jobs:
           sudo apt-get install -y --no-install-recommends \
             dpkg-dev apt-utils createrepo-c rpm gnupg xz-utils
 
-      - name: Download assets from every published release
+      - name: Download the packages of every published release
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
-        run: |
-          set -euo pipefail
-          mkdir -p assets
-
-          # Drafts have no public assets; skip them. Pre-releases are included so
-          # that beta packages are still installable.
-          tags=$(gh release list --limit 500 --json tagName,isDraft \
-                 --jq '.[] | select(.isDraft == false) | .tagName')
-
-          if [ -z "$tags" ]; then
-            echo "No published releases found — the site will be built empty."
-            exit 0
-          fi
-
-          while IFS= read -r tag; do
-            [ -n "$tag" ] || continue
-            echo "::group::Downloading assets for $tag"
-            mkdir -p "assets/$tag"
-            # `|| true` keeps releases without matching assets from failing the run.
-            gh release download "$tag" --dir "assets/$tag" --clobber \
-              --pattern '*' || echo "No downloadable assets for $tag"
-            echo "::endgroup::"
-          done <<< "$tags"
-
-          find assets -type f | sort
+        run: bash scripts/fetch-releases.sh
 
       - name: Import signing key
         env:
@@ -173,6 +149,7 @@ jobs:
       - name: Build signed APT + DNF repository
         env:
           ASSETS_DIR: assets
+          OTHER_ASSETS: other-assets.tsv
           SITE_DIR: _site
           BASE_URL: ${{ steps.site.outputs.url }}
           PKG_BASE_URL: ${{ vars.PKG_BASE_URL }}
@@ -252,15 +229,44 @@ jobs:
           done < "$changed"
           echo "::endgroup::"
 
-          # 2. Then the freshly signed indexes. These are compared by timestamp,
-          #    so they are re-uploaded on every run: they must never be stale.
-          #    A format with no packages left gets an empty directory, so the
-          #    sync wipes its old indexes instead of leaving them pointing at
-          #    files that step 3 is about to delete.
+          # 2. Then the freshly signed indexes. APT reads them by hash, so the
+          #    new hashes go up before the Release file that names them, and
+          #    those of the two versions before stay available to whoever still
+          #    holds an older Release file. .by-hash-history on R2 keeps one
+          #    line per version, oldest first, with the paths it uses.
           echo "::group::Uploading indexes"
           mkdir -p _site/deb/dists _site/rpm/repodata
+          history="${RUNNER_TEMP}/by-hash-history"
+          older="${RUNNER_TEMP}/older-dists"
+          rm -rf "$older"; mkdir -p "$older"
+          aws s3 cp "$s3/.by-hash-history" "$history.old" "${ep[@]}" 2>/dev/null || : > "$history.old"
+          current=$(cd _site/deb/dists && find . -path '*/by-hash/*' -type f -printf '%P\n' \
+                    | LC_ALL=C sort | paste -sd ' ' -)
+          if [ -n "$current" ]; then
+            { cat "$history.old"; printf '%s\n' "$current"; } \
+              | awk 'NF && $0 != last { print; last = $0 }' | tail -n 3 > "$history"
+            aws s3 sync "$s3/deb/dists" "$older" --exclude '*' --include '*/by-hash/*' "${ep[@]}"
+            tr ' ' '\n' < "$history" | sort -u | while IFS= read -r rel; do
+              if [ ! -e "_site/deb/dists/$rel" ] && [ -e "$older/$rel" ]; then
+                mkdir -p "_site/deb/dists/$(dirname "$rel")"
+                cp -p "$older/$rel" "_site/deb/dists/$rel"
+              fi
+            done
+            aws s3 sync _site/deb/dists "$s3/deb/dists" --exclude '*' --include '*/by-hash/*' "${ep[@]}"
+          else
+            : > "$history"
+          fi
+          aws s3 cp "$history" "$s3/.by-hash-history" "${ep[@]}"
+
+          #    The rest is compared by timestamp, so it is re-uploaded on every
+          #    run: it must never be stale. A format with no packages left gets
+          #    an empty directory, so the sync wipes its old indexes instead of
+          #    leaving them pointing at files that step 3 is about to delete.
           aws s3 sync _site/deb/dists "$s3/deb/dists" --delete "${ep[@]}"
           aws s3 sync _site/rpm/repodata "$s3/rpm/repodata" --delete "${ep[@]}"
+          for key in _site/deb/*.pgp; do
+            aws s3 cp "$key" "$s3/deb/$(basename "$key")" "${ep[@]}"
+          done
           echo "::endgroup::"
 
           # 3. Only now drop packages that no published release carries any more.

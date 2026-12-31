@@ -7,7 +7,13 @@ Fails (exit 1) unless:
 
 - every package an APT or DNF index lists exists in the bucket with exactly
   the size and SHA-256 the index promises (the "Hash Sum mismatch" case);
-- every index file listed in the APT Release file matches its recorded hash;
+- every index file listed in the APT Release file matches its recorded hash,
+  is also served under that hash (by-hash), and every by-hash file holds what
+  its name says;
+- the Release file announces by-hash and carries no MD5 or SHA-1;
+- every .deb sits in the pool where Debian and reprepro would put it;
+- a repository with packages also has its keyring package and the binary
+  certificate at its root;
 - no package sits in the bucket without an index referencing it;
 - the set of package file names equals EXPECTED_FILE... (when given; pass
   the single argument "-" to expect an empty repository, with no indexes);
@@ -30,8 +36,8 @@ expected = sys.argv[2:]
 errors = []
 
 
-def sha256(path):
-    h = hashlib.sha256()
+def sha256(path, algo="SHA256"):
+    h = hashlib.new(algo)
     with open(path, "rb") as fh:
         for chunk in iter(lambda: fh.read(1 << 20), b""):
             h.update(chunk)
@@ -49,15 +55,27 @@ def files_under(sub, skip=()):
     return out
 
 
-def check_object(rel, size, digest, source):
+def check_object(rel, size, digest, source, algo="SHA256"):
     path = os.path.join(bucket, rel)
     if not os.path.isfile(path):
         errors.append(f"{source} lists {rel}, missing from the bucket")
         return
     if size is not None and os.path.getsize(path) != size:
         errors.append(f"{rel}: size {os.path.getsize(path)} on the bucket, {size} in {source}")
-    if sha256(path) != digest:
-        errors.append(f"{rel}: SHA-256 on the bucket differs from {source} (Hash Sum mismatch)")
+    if sha256(path, algo) != digest:
+        errors.append(f"{rel}: {algo} on the bucket differs from {source} (Hash Sum mismatch)")
+
+
+KEYRING = "apprelease-archive-keyring"
+
+
+def pool_path(fields):
+    """Where Debian and reprepro keep a package of component main."""
+    source = fields.get("Source", fields["Package"]).split(" ")[0]
+    prefix = source[:4] if source.startswith("lib") and len(source) > 3 else source[0]
+    version = fields["Version"].split(":", 1)[-1]
+    return (f"pool/main/{prefix}/{source}/"
+            f"{fields['Package']}_{version}_{fields['Architecture']}.deb")
 
 
 # --- APT -------------------------------------------------------------------
@@ -66,16 +84,28 @@ dists = os.path.join(bucket, "deb/dists/stable")
 if os.path.isfile(os.path.join(dists, "Release")):
     with open(os.path.join(dists, "Release"), encoding="utf-8") as fh:
         release = fh.read()
-    in_sha = False
+    algo, seen = None, set()
     for line in release.splitlines():
-        if line.startswith("SHA256:"):
-            in_sha = True
+        if not line.startswith(" "):
+            algo = line[:-1] if line.endswith(":") else None
+            seen.add(algo)
             continue
-        if in_sha and line.startswith(" "):
-            digest, size, name = line.split()
-            check_object(f"deb/dists/stable/{name}", int(size), digest, "Release")
-        else:
-            in_sha = False
+        digest, size, name = line.split()
+        folder, _, _base = name.rpartition("/")
+        check_object(f"deb/dists/stable/{name}", int(size), digest, "Release", algo)
+        check_object(f"deb/dists/stable/{folder}/by-hash/{algo}/{digest}", int(size), digest,
+                     "Release", algo)
+    if seen - {None} != {"SHA256", "SHA512"}:
+        errors.append(f"Release carries the hashes {sorted(seen - {None})}, expected SHA256 and SHA512")
+    if "Acquire-By-Hash: yes" not in release.splitlines():
+        errors.append("Release does not announce Acquire-By-Hash")
+    for rel in sorted(files_under("deb/dists")):
+        folder, digest = os.path.split(rel)
+        if os.path.basename(os.path.dirname(folder)) == "by-hash":
+            if sha256(os.path.join(bucket, rel), os.path.basename(folder)) != digest:
+                errors.append(f"{rel} does not hold what its name says")
+    if not os.path.isfile(os.path.join(bucket, f"deb/{KEYRING}.pgp")):
+        errors.append(f"deb/{KEYRING}.pgp is missing")
 
     for rel in sorted(files_under("deb/dists")):
         if not rel.endswith("/Packages"):
@@ -87,6 +117,8 @@ if os.path.isfile(os.path.join(dists, "Release")):
                     if ": " in line and not line.startswith(" "))
                 if "Filename" not in fields:
                     continue
+                if fields["Filename"] != pool_path(fields):
+                    errors.append(f"{fields['Filename']} should be {pool_path(fields)}")
                 obj = f"deb/{fields['Filename']}"
                 referenced.add(obj)
                 check_object(obj, int(fields["Size"]), fields["SHA256"], rel)
@@ -136,6 +168,10 @@ for rel in sorted(stored - referenced):
 if expected:
     want = set() if expected == ["-"] else set(expected)
     have = {os.path.basename(r) for r in stored}
+    keyrings = {n for n in have if n.startswith(f"{KEYRING}_")}
+    have -= keyrings
+    if len(keyrings) != any(n.endswith(".deb") for n in want):
+        errors.append(f"unexpected keyring packages on the bucket: {sorted(keyrings)}")
     if have != want:
         errors.append(f"package set on the bucket is {sorted(have)}, expected {sorted(want)}")
     if expected == ["-"] and (files_under("deb/dists") or files_under("rpm/repodata")):
